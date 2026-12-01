@@ -168,6 +168,35 @@ class GitHub:
             return False
 
 
+def milestone_state(gh: GitHub, number: int) -> str:
+    return gh.get(f"/milestones/{number}").get("state", "open")
+
+
+def attach_milestone(gh: GitHub, number: int, planned: Optional[int]) -> Optional[int]:
+    """Attach `planned` to the item and converge if it closed meanwhile.
+
+    After the write the destination is re-read. If it closed in the meantime
+    (late successful write), its items are migrated; if the write was rejected
+    because it closed, the earliest open milestone is re-selected. Returns the
+    milestone number the item was last assigned to, if any.
+    """
+    tried: Optional[int] = None
+    for _ in range(5):
+        if planned is None:
+            return tried
+        tried = planned
+        ok = gh.write("PATCH", f"/issues/{number}", {"milestone": planned})
+        if gh.dry_run:
+            return planned
+        if ok:
+            if milestone_state(gh, planned) != "open":  # landed on a closed one
+                run_milestone_closed(gh, planned)
+            return planned
+        nxt = earliest_milestone(gh.get_all("/milestones?state=open"))
+        planned = nxt["number"] if nxt and nxt["number"] != planned else None
+    return tried
+
+
 def run_item(gh: GitHub, number: int, args) -> dict:
     item = gh.get(f"/issues/{number}")  # works for issues and PRs
     is_pr = "pull_request" in item
@@ -185,28 +214,39 @@ def run_item(gh: GitHub, number: int, args) -> dict:
     for name in plan["remove"]:
         gh.write("DELETE", f"/issues/{number}/labels/{urllib.parse.quote(name, safe='')}")
     if plan["milestone"] is not None:
-        gh.write("PATCH", f"/issues/{number}", {"milestone": plan["milestone"]})
+        attach_milestone(gh, number, plan["milestone"])
     return plan
 
 
-def run_milestone_closed(gh: GitHub, closed_number: int, depth: int = 0) -> dict:
-    milestones = gh.get_all("/milestones?state=open")
-    issues = gh.get_all(f"/issues?milestone={closed_number}&state=open")  # includes PRs
-    plan = plan_milestone_closed(issues, milestones, closed_number)
-    if plan["target"] is None:
-        print("no open milestone; nothing to move")
-        return plan
-    for number in plan["move"]:
-        gh.write("PATCH", f"/issues/{number}", {"milestone": plan["target"]})
-    # The destination may have been closed while we were moving items (its own
-    # close run may already have scanned). Reconcile: re-run for this milestone
-    # (rejected patches) and for the destination (items that landed after its scan).
-    if not gh.dry_run and plan["move"] and depth < 3:
-        if gh.get(f"/milestones/{plan['target']}").get("state") != "open":
+MAX_RECONCILE_STEPS = 50  # safety bound; each step consumes one closed milestone
+
+
+def run_milestone_closed(gh: GitHub, closed_number: int) -> dict:
+    """Move open non-stale items out of a closed milestone, converging even if
+    destinations close while we work: after each move the destination is
+    re-read, and a closed destination (late arrivals) and the source (rejected
+    writes) are scanned again, iteratively and without a fixed depth."""
+    first_plan: Optional[dict] = None
+    pending = [closed_number]
+    seen_steps = 0
+    while pending and seen_steps < MAX_RECONCILE_STEPS:
+        seen_steps += 1
+        source = pending.pop()
+        milestones = gh.get_all("/milestones?state=open")
+        issues = gh.get_all(f"/issues?milestone={source}&state=open")  # includes PRs
+        plan = plan_milestone_closed(issues, milestones, source)
+        first_plan = first_plan or plan
+        if plan["target"] is None:
+            print("no open milestone; nothing to move")
+            continue
+        for number in plan["move"]:
+            gh.write("PATCH", f"/issues/{number}", {"milestone": plan["target"]})
+        if gh.dry_run or not plan["move"]:
+            continue
+        if milestone_state(gh, plan["target"]) != "open":
             print(f"destination {plan['target']} closed mid-run; reconciling")
-            run_milestone_closed(gh, closed_number, depth + 1)
-            run_milestone_closed(gh, plan["target"], depth + 1)
-    return plan
+            pending += [source, plan["target"]]
+    return first_plan or {"target": None, "move": [], "skipped_stale": []}
 
 
 def parse_numbers(spec: str) -> List[int]:

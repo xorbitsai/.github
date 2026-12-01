@@ -1,6 +1,8 @@
+import io
 import os
 import re
 import sys
+import urllib.error
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -124,50 +126,123 @@ class Misc(unittest.TestCase):
         self.assertTrue(gh.write("POST", "/issues/1/labels", {"labels": ["bug"]}))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FakeGH(p.GitHub):
-    """Adapter-level fake: serves paged milestones and records writes."""
+    """Stateful fake: milestones, item membership, PATCH effects, and a hook
+    that runs before each PATCH to simulate concurrent close events."""
 
-    def __init__(self, pages, milestone_states=None):
+    def __init__(self, milestones, items, reject_closed=False):
         super().__init__("o/r", None, dry_run=False)
-        self.pages, self.writes, self.states = pages, [], milestone_states or {}
-        self.issues = {}
+        self.ms = {m["number"]: dict(m) for m in milestones}
+        self.items = {n: {"number": n, "labels": [], "milestone": ms_} for n, ms_ in items.items()}
+        self.reject_closed, self.before_patch, self.patches = reject_closed, None, []
+
+    def close(self, number):
+        self.ms[number]["state"] = "closed"
 
     def _req(self, method, path, data=None):
-        if method != "GET":
-            self.writes.append((method, path, data))
+        if method == "PATCH":
+            n, target = int(path.rsplit("/", 1)[1]), data["milestone"]
+            if self.before_patch:
+                self.before_patch(target)
+            self.patches.append((n, target))
+            if self.reject_closed and self.ms[target]["state"] != "open":
+                raise urllib.error.HTTPError(path, 422, "closed", {}, io.BytesIO(b""))
+            self.items[n]["milestone"] = target
             return None, {}
         if "/milestones?" in path:
-            m = re.search(r"[?&]page=(\d+)", path)
-            n = int(m.group(1)) if m else 1
-            link = f'<{p.API}/repos/o/r/milestones?state=open&per_page=100&page={n + 1}>; rel="next"' if n < len(self.pages) else ""
-            return self.pages[n - 1], {"Link": link}
+            return [m for m in self.ms.values() if m["state"] == "open"], {}
         if "/milestones/" in path:
-            return {"state": self.states.get(int(path.rsplit("/", 1)[1]), "open")}, {}
+            return {"state": self.ms[int(path.rsplit("/", 1)[1])]["state"]}, {}
         if "/issues?milestone=" in path:
             num = int(path.split("milestone=")[1].split("&")[0])
-            return self.issues.get(num, []), {}
+            return [i for i in self.items.values() if i["milestone"] == num], {}
         raise AssertionError(path)
+
+
+def chain(*numbers):
+    return [ms(n, str(n), f"2026-01-0{i + 1}T00:00:00Z") for i, n in enumerate(numbers)]
+
+
+class Converges(unittest.TestCase):
+    def closing_hook(self, gh, closing):
+        """Before the first PATCH to a milestone in `closing`, close it and run
+        its own close handler, as a concurrent workflow run would."""
+        done = set()
+
+        def hook(target):
+            if target in closing and target not in done:
+                done.add(target)
+                gh.close(target)
+                p.run_milestone_closed(gh, target)
+
+        gh.before_patch = hook
+
+    def final(self, gh):
+        return {i["milestone"] for i in gh.items.values()}
+
+    def test_single_close_race(self):
+        gh = FakeGH(chain(1, 2, 3), {10: 1, 11: 1})
+        gh.items[10]["labels"] = []
+        self.closing_hook(gh, {2})
+        gh.close(1)
+        p.run_milestone_closed(gh, 1)
+        self.assertEqual(self.final(gh), {3})
+
+    def test_long_close_chain_converges(self):
+        gh = FakeGH(chain(1, 2, 3, 4, 5, 6, 7), {10: 1})
+        self.closing_hook(gh, {2, 3, 4, 5})
+        gh.close(1)
+        p.run_milestone_closed(gh, 1)
+        self.assertEqual(self.final(gh), {6})
+
+    def test_rejected_writes_converge(self):
+        gh = FakeGH(chain(1, 2, 3, 4), {10: 1}, reject_closed=True)
+        self.closing_hook(gh, {2, 3})
+        gh.close(1)
+        p.run_milestone_closed(gh, 1)
+        self.assertEqual(self.final(gh), {4})
+
+    def test_without_race_moves_once(self):
+        gh = FakeGH(chain(1, 2), {10: 1})
+        gh.close(1)
+        p.run_milestone_closed(gh, 1)
+        self.assertEqual(gh.patches, [(10, 2)])
+
+    def test_item_attach_late_success_converges(self):
+        gh = FakeGH(chain(2, 3), {10: None})
+        self.closing_hook(gh, {2})
+        p.attach_milestone(gh, 10, 2)
+        self.assertEqual(self.final(gh), {3})
+
+    def test_item_attach_rejected_reselects(self):
+        gh = FakeGH(chain(2, 3), {10: None}, reject_closed=True)
+        self.closing_hook(gh, {2})
+        p.attach_milestone(gh, 10, 2)
+        self.assertEqual(self.final(gh), {3})
+
+    def test_item_attach_gives_up_when_nothing_open(self):
+        gh = FakeGH(chain(2), {10: None}, reject_closed=True)
+        self.closing_hook(gh, {2})
+        p.attach_milestone(gh, 10, 2)  # must terminate
+        self.assertEqual(self.final(gh), {None})
 
 
 class Adapter(unittest.TestCase):
     def test_earliest_milestone_on_later_page_is_found(self):
-        gh = FakeGH([[ms(2, "new", "2026-05-01T00:00:00Z")], [ms(1, "oldest", "2020-01-01T00:00:00Z")]])
+        pages = [[ms(2, "new", "2026-05-01T00:00:00Z")], [ms(1, "oldest", "2020-01-01T00:00:00Z")]]
+
+        class Paged(p.GitHub):
+            def _req(self, method, path, data=None):
+                m = re.search(r"[?&]page=(\d+)", path)
+                n = int(m.group(1)) if m else 1
+                link = f'<{p.API}/x?page={n + 1}>; rel="next"' if n < len(pages) else ""
+                return pages[n - 1], {"Link": link}
+
+        gh = Paged("o/r", None, dry_run=False)
         self.assertEqual(p.earliest_milestone(gh.get_all("/milestones?state=open"))["number"], 1)
 
-    def test_close_reconciles_when_destination_closed_mid_run(self):
-        gh = FakeGH([[ms(2, "B", "2026-01-01T00:00:00Z")]], milestone_states={2: "closed"})
-        gh.issues = {1: [{"number": 10, "labels": []}], 2: []}
-        p.run_milestone_closed(gh, 1)
-        patches = [w for w in gh.writes if w[0] == "PATCH"]
-        self.assertTrue(patches and patches[0][2] == {"milestone": 2})
-        self.assertGreater(len(patches), 1)  # re-ran for A and B; bounded by depth
 
-    def test_close_without_race_moves_once(self):
-        gh = FakeGH([[ms(2, "B", "2026-01-01T00:00:00Z")]])
-        gh.issues = {1: [{"number": 10, "labels": []}]}
-        p.run_milestone_closed(gh, 1)
-        self.assertEqual(len([w for w in gh.writes if w[0] == "PATCH"]), 1)
+if __name__ == "__main__":
+    unittest.main()
