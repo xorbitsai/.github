@@ -171,7 +171,7 @@ class GitHub:
 def run_item(gh: GitHub, number: int, args) -> dict:
     item = gh.get(f"/issues/{number}")  # works for issues and PRs
     is_pr = "pull_request" in item
-    milestones = gh.get("/milestones?state=open&per_page=100")
+    milestones = gh.get_all("/milestones?state=open")
     plan = plan_item(
         item,
         milestones,
@@ -189,14 +189,23 @@ def run_item(gh: GitHub, number: int, args) -> dict:
     return plan
 
 
-def run_milestone_closed(gh: GitHub, closed_number: int) -> dict:
-    milestones = gh.get("/milestones?state=open&per_page=100")
+def run_milestone_closed(gh: GitHub, closed_number: int, depth: int = 0) -> dict:
+    milestones = gh.get_all("/milestones?state=open")
     issues = gh.get_all(f"/issues?milestone={closed_number}&state=open")  # includes PRs
     plan = plan_milestone_closed(issues, milestones, closed_number)
     if plan["target"] is None:
         print("no open milestone; nothing to move")
+        return plan
     for number in plan["move"]:
         gh.write("PATCH", f"/issues/{number}", {"milestone": plan["target"]})
+    # The destination may have been closed while we were moving items (its own
+    # close run may already have scanned). Reconcile: re-run for this milestone
+    # (rejected patches) and for the destination (items that landed after its scan).
+    if not gh.dry_run and plan["move"] and depth < 3:
+        if gh.get(f"/milestones/{plan['target']}").get("state") != "open":
+            print(f"destination {plan['target']} closed mid-run; reconciling")
+            run_milestone_closed(gh, closed_number, depth + 1)
+            run_milestone_closed(gh, plan["target"], depth + 1)
     return plan
 
 

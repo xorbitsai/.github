@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import unittest
 
@@ -125,3 +126,48 @@ class Misc(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeGH(p.GitHub):
+    """Adapter-level fake: serves paged milestones and records writes."""
+
+    def __init__(self, pages, milestone_states=None):
+        super().__init__("o/r", None, dry_run=False)
+        self.pages, self.writes, self.states = pages, [], milestone_states or {}
+        self.issues = {}
+
+    def _req(self, method, path, data=None):
+        if method != "GET":
+            self.writes.append((method, path, data))
+            return None, {}
+        if "/milestones?" in path:
+            m = re.search(r"[?&]page=(\d+)", path)
+            n = int(m.group(1)) if m else 1
+            link = f'<{p.API}/repos/o/r/milestones?state=open&per_page=100&page={n + 1}>; rel="next"' if n < len(self.pages) else ""
+            return self.pages[n - 1], {"Link": link}
+        if "/milestones/" in path:
+            return {"state": self.states.get(int(path.rsplit("/", 1)[1]), "open")}, {}
+        if "/issues?milestone=" in path:
+            num = int(path.split("milestone=")[1].split("&")[0])
+            return self.issues.get(num, []), {}
+        raise AssertionError(path)
+
+
+class Adapter(unittest.TestCase):
+    def test_earliest_milestone_on_later_page_is_found(self):
+        gh = FakeGH([[ms(2, "new", "2026-05-01T00:00:00Z")], [ms(1, "oldest", "2020-01-01T00:00:00Z")]])
+        self.assertEqual(p.earliest_milestone(gh.get_all("/milestones?state=open"))["number"], 1)
+
+    def test_close_reconciles_when_destination_closed_mid_run(self):
+        gh = FakeGH([[ms(2, "B", "2026-01-01T00:00:00Z")]], milestone_states={2: "closed"})
+        gh.issues = {1: [{"number": 10, "labels": []}], 2: []}
+        p.run_milestone_closed(gh, 1)
+        patches = [w for w in gh.writes if w[0] == "PATCH"]
+        self.assertTrue(patches and patches[0][2] == {"milestone": 2})
+        self.assertGreater(len(patches), 1)  # re-ran for A and B; bounded by depth
+
+    def test_close_without_race_moves_once(self):
+        gh = FakeGH([[ms(2, "B", "2026-01-01T00:00:00Z")]])
+        gh.issues = {1: [{"number": 10, "labels": []}]}
+        p.run_milestone_closed(gh, 1)
+        self.assertEqual(len([w for w in gh.writes if w[0] == "PATCH"]), 1)

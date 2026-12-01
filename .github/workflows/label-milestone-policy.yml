@@ -34,7 +34,9 @@ jobs:
       issues: write
       pull-requests: write
     concurrency:
-      group: label-policy-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.milestone.number }}
+      # separate namespaces: an item and a milestone can share a number, and a pending
+      # milestone migration must never be replaced by a later item run
+      group: label-policy-${{ github.repository }}-${{ github.event_name == 'milestone' && format('milestone-{0}', github.event.milestone.number) || format('item-{0}', github.event.pull_request.number || github.event.issue.number) }}
       cancel-in-progress: false
     steps:
       - name: Fetch policy script
