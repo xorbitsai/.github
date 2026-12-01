@@ -1,0 +1,59 @@
+# Reusable workflow: label and milestone policy (replaces XprobeBot's behaviour).
+#
+# Caller example: see README section "Label and milestone policy".
+# Security: never checks out the caller's code; PR/issue text is read through
+# the API by the script and never interpolated into a shell command.
+name: Label and milestone policy
+
+on:
+  workflow_call:
+    inputs:
+      skip-removal-on-issues:
+        description: Do not remove policy labels from issues (repos whose issue templates add labels).
+        type: boolean
+        default: false
+      attach-milestone:
+        description: Attach the earliest open milestone to items that have none.
+        type: boolean
+        default: true
+      dry-run:
+        description: Print the plan without writing.
+        type: boolean
+        default: false
+      policy-ref:
+        description: Ref of xorbitsai/.github to take the script from. Keep it equal to the ref used in `uses:`.
+        type: string
+        default: main
+
+permissions: {}
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: label-policy-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.milestone.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Fetch policy script
+        uses: actions/checkout@v4
+        with:
+          repository: xorbitsai/.github
+          ref: ${{ inputs.policy-ref }}
+          path: policy
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Apply policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIP_REMOVAL: ${{ inputs.skip-removal-on-issues }}
+          ATTACH_MS: ${{ inputs.attach-milestone }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          args=()
+          [ "$SKIP_REMOVAL" = "true" ] && args+=(--skip-removal-on-issues)
+          [ "$ATTACH_MS" != "true" ] && args+=(--no-attach-milestone)
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          python3 policy/scripts/label_milestone_policy.py "${args[@]}"
